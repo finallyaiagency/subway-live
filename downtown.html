@@ -1375,11 +1375,13 @@ function draw(t) {
 
   drawTrainItems(1);
 
-  // ---- confirmed-update flash (see rtConfirmed): a red pulse over
-  // each train the latest poll confirmed from the field. Drawn after
-  // every layer at full brightness, so it reads even for underground
-  // trains under the translucent ground. Pure overlay: the amber
-  // selection outline/ring, the GPS anchor and follow are untouched. ----
+  // ---- confirmed-update tick (see rtConfirmed): a small white ring
+  // at the head of each train the latest poll confirmed from the
+  // field. It expands slightly and fades over ~0.5 s — a quiet tick,
+  // drawn after every layer at full brightness so it reads even for
+  // underground trains under the translucent ground. Pure overlay:
+  // the amber selection outline/ring, the GPS anchor and follow are
+  // untouched. ----
   for (const it of items) {
     const pulse = flashPulse(it.tr);
     if (!pulse) continue;
@@ -1388,30 +1390,13 @@ function draw(t) {
     if (it.hx < -trainPx - 40 || it.hx > W + trainPx + 40 ||
         it.hy < -trainPx - 40 || it.hy > H + trainPx + 40) continue;
     ctx.save();
-    if (spec.carLenM / mpp >= CAR_ZOOM_MIN_PX) {
-      // car mode: pulsing red outline hugging the whole consist
-      const widPx = spec.carWidM / mpp;
-      ctx.lineJoin = "round"; ctx.lineCap = "round";
-      for (const [lw, al] of [[widPx + 13, 0.30], [widPx + 5, 0.85]]) {
-        ctx.beginPath();
-        const steps = Math.max(2, Math.ceil(spec.totalM / 15));
-        for (let k = 0; k <= steps; k++) {
-          const p = pointAt(it.path, it.rDist - it.pos.dir * spec.totalM * (k / steps));
-          const [px, py] = toXY(p.lon, p.lat);
-          if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-        }
-        ctx.globalAlpha = al * pulse;
-        ctx.lineWidth = lw;
-        ctx.strokeStyle = FLASH_COLOR;
-        ctx.stroke();
-      }
-    } else {
-      // marker mode: red wash + expanding ring over the pill
-      ctx.beginPath(); ctx.arc(it.hx, it.hy, 10, 0, Math.PI * 2);
-      ctx.globalAlpha = 0.30 * pulse; ctx.fillStyle = FLASH_COLOR; ctx.fill();
-      ctx.beginPath(); ctx.arc(it.hx, it.hy, 12 + 7 * flashPhase(it.tr), 0, Math.PI * 2);
-      ctx.globalAlpha = 0.25 + 0.75 * pulse; ctx.lineWidth = 3; ctx.strokeStyle = FLASH_COLOR; ctx.stroke();
-    }
+    // one ring at the head: around the pill in marker mode; in car
+    // mode sized to hug the head car. No fill, no wash, no glow.
+    let r0 = 9;
+    if (spec.carLenM / mpp >= CAR_ZOOM_MIN_PX)
+      r0 = Math.max(r0, spec.carWidM / mpp / 2 + 3);
+    ctx.beginPath(); ctx.arc(it.hx, it.hy, r0 + 6 * flashPhase(it.tr), 0, Math.PI * 2);
+    ctx.globalAlpha = 0.9 * pulse; ctx.lineWidth = 2; ctx.strokeStyle = FLASH_COLOR; ctx.stroke();
     ctx.restore();
   }
 
@@ -1568,18 +1553,18 @@ function correctScheduled(rt) {
   return best;
 }
 
-/* ------------- confirmed-update flash -------------
-   A train flashes red for ~2.5 s when a poll CONFIRMS it from the
-   field: between two consecutive successful polls, either the feed's
+/* ------------- confirmed-update tick -------------
+   A train shows a subtle white tick for ~0.5 s when a poll CONFIRMS
+   it from the field: between consecutive successful polls, the feed's
    earliest timed stop update for the trip moved to a later stop (the
    train was reported past a station), or the predicted time for that
    same first stop shifted by >= FLASH_SHIFT_S (the feed re-anchored
    the train to a fresh report instead of rolling the timetable
-   forward). A trip seen for the first time never flashes, and neither
-   do schedule-only trips (they never pass through here). The flash
-   clock is wall time (performance.now): ~2.5 real seconds at any sim
+   forward). A trip seen for the first time never ticks, and neither
+   do schedule-only trips (they never pass through here). The tick
+   clock is wall time (performance.now): ~0.5 real seconds at any sim
    speed, and it can never stick if rendering pauses. */
-const FLASH_MS = 2500, FLASH_SHIFT_S = 10, FLASH_COLOR = "#ff2a1e";
+const FLASH_MS = 500, FLASH_SHIFT_S = 10, FLASH_COLOR = "#ffffff";
 function rtFirstUpdate(rt) {
   let first = null;
   for (const u of rt.updates) {
@@ -1603,7 +1588,7 @@ function flashAge(tr) { return tr._flashAt == null ? Infinity : performance.now(
 function flashPulse(tr) {
   const age = flashAge(tr);
   if (age < 0 || age >= FLASH_MS) return 0;
-  return Math.abs(Math.sin(age / FLASH_MS * Math.PI * 2));   // two pulses
+  return Math.sin(age / FLASH_MS * Math.PI);   // one gentle pulse: up, then out
 }
 function flashPhase(tr) {
   const age = flashAge(tr);
