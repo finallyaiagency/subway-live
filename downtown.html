@@ -577,7 +577,18 @@ function syncRotUI() {
 window.addEventListener("resize", onResize);
 fitView();
 
-/* ---------------- pointer input: drag pan / pinch / wheel / double-tap ---------------- */
+/* ---------------- pointer input: drag pan / pinch / wheel / double-tap ----------------
+   One finger drags = pan only (never zooms, never rotates). Two fingers =
+   pinch zoom + rotate about the gesture midpoint. A second finger starting
+   a pinch ends follow, like any real drag: follow re-centres the view every
+   frame, and leaving it on through a pinch made the map pivot around the
+   followed train instead of the fingers. Pointer capture is released on
+   every end, and lostpointercapture drops the pointer too: on iOS the
+   capture can be lost with no pointerup/pointercancel ever delivered
+   (system interruption, permission dialog, app switch), and a pointer left
+   in the map turned every later one-finger drag into a phantom pinch
+   against its stale position. Third and further pointers are ignored, so
+   the active set can never exceed the pair the pinch math expects. */
 {
   const pointers = new Map();
   let lastTap = 0, lastTapX = 0, lastTapY = 0, lastDblZoom = 0;
@@ -593,12 +604,22 @@ fitView();
              mx: (p[0].x + p[1].x) / 2, my: (p[0].y + p[1].y) / 2,
              a: Math.atan2(p[1].y - p[0].y, p[1].x - p[0].x) };
   }
+  function dropPointer(id) {
+    if (!pointers.delete(id)) return;
+    try {
+      if (typeof canvas.hasPointerCapture !== "function" || canvas.hasPointerCapture(id))
+        canvas.releasePointerCapture(id);
+    } catch (err) {}
+  }
   canvas.addEventListener("pointerdown", e => {
+    if (pointers.has(e.pointerId)) pointers.delete(e.pointerId);   // id reuse / a missed end: start clean
+    if (pointers.size >= 2) return;   // extra fingers are not tracked; the pair owns the gesture
     try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
     const multi = pointers.size > 0;
     if (multi) for (const p of pointers.values()) p.multi = true;
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY,
       x0: e.clientX, y0: e.clientY, t0: performance.now(), multi });
+    if (multi) followTid = null;   // a pinch is a real drag: follow ends (selection stays)
   });
   canvas.addEventListener("pointermove", e => {
     if (!pointers.has(e.pointerId)) return;
@@ -625,7 +646,7 @@ fitView();
   function endPointer(e) {
     const entry = pointers.get(e.pointerId);
     const wasSingle = pointers.size === 1 && !!entry;
-    pointers.delete(e.pointerId);
+    dropPointer(e.pointerId);
     if (wasSingle && e.type === "pointerup" && entry && !entry.multi &&
         performance.now() - entry.t0 < 500 &&
         Math.hypot(e.clientX - entry.x0, e.clientY - entry.y0) < 8) {
@@ -645,6 +666,7 @@ fitView();
   }
   canvas.addEventListener("pointerup", endPointer);
   canvas.addEventListener("pointercancel", endPointer);
+  canvas.addEventListener("lostpointercapture", e => { dropPointer(e.pointerId); });
   canvas.addEventListener("wheel", e => {
     e.preventDefault();
     if (tiltDeg > 0) zoomAt(W / 2, H / 2, Math.exp(-e.deltaY * 0.0016));  // center-zoom while tilted
