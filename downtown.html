@@ -1835,15 +1835,34 @@ function locOnFix(pos) {
   if (gpsPendingFind) { gpsPendingFind = false; findMyTrain(); }
 }
 function locOnError(err) {
-  if (locWatchId !== null && typeof navigator !== "undefined" && navigator.geolocation &&
-      navigator.geolocation.clearWatch) {
-    try { navigator.geolocation.clearWatch(locWatchId); } catch (e) {}
+  // Never surface the raw platform error message: on iOS it is a
+  // system string that means nothing to a rider. Branch on the code.
+  const code = err && typeof err.code === "number" ? err.code : 0;
+  if (code === 1) {
+    // PERMISSION_DENIED - terminal until the user changes the site's
+    // setting: clear the watch, drop to the red state, say how to fix it
+    if (locWatchId !== null && typeof navigator !== "undefined" && navigator.geolocation &&
+        navigator.geolocation.clearWatch) {
+      try { navigator.geolocation.clearWatch(locWatchId); } catch (e) {}
+    }
+    locWatchId = null;
+    if (locateBtn) locateBtn.classList.remove("on");
+    gpsPendingFind = false;   // a denial ends any pending My Train find
+    locSetState("err");
+    locShowNote("Location denied \u2014 allow it for this site in Safari settings");
+    return;
   }
-  locWatchId = null;
-  if (locateBtn) locateBtn.classList.remove("on");
-  gpsPendingFind = false;   // a denial ends any pending My Train find
-  locSetState("err");
-  locShowNote(err && err.message ? String(err.message) : "Location unavailable here");
+  // Codes 0 / 2 / 3 (unknown / position unavailable / timeout) are
+  // TRANSIENT - the normal underground no-fix condition. The watch
+  // stays alive; the last fix, the blue dot and the GPS anchor are
+  // kept exactly as they are (the anchor drop stays governed by the
+  // fix-age rules, not by this callback), and a pending My Train
+  // find stays armed. The next good fix clears this note and
+  // restores the green state on its own (locOnFix).
+  locShowNote(code === 3
+    ? "Location timed out \u2014 still trying"
+    : "GPS unavailable right now (underground?) \u2014 holding last position", "info");
+  if (!locFix) locSetState("acq");   // no fix yet: still acquiring, never red
 }
 function locOnOrientation(e) {
   let h = null;
