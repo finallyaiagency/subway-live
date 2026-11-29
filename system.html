@@ -1487,13 +1487,10 @@ function draw(t) {
     const showLabels = labelsOn || metersPerPx() < 4;  // high zoom: always name stations in view
     if (showLabels) {
       ctx.font = "20px -apple-system, 'Helvetica Neue', Arial, sans-serif";
-      ctx.lineWidth = 2.5;
-      ctx.strokeStyle = "rgba(240,240,240,0.55)";   // pale halo: dark labels stay legible on any layer
-      ctx.fillStyle = "#2e2e2e";
+      ctx.fillStyle = "#add8e6";   // light blue, no outline (Kevin, 2026-11-29)
       for (const st of DATA.stations) {
         const [x, y] = toXY(st.lon, st.lat);
         if (x < -190 || x > W + 10 || y < -10 || y > H + 10) continue;
-        ctx.strokeText(st.name, x + 5, y - 4);
         ctx.fillText(st.name, x + 5, y - 4);
       }
     }
