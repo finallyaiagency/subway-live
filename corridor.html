@@ -138,7 +138,7 @@
       <button class="btn speed on" data-speed="1">1&times;</button>
       <button class="btn speed" data-speed="10">10&times;</button>
       <button class="btn speed" data-speed="60">60&times;</button>
-      <span id="speedCtl"><label for="speedSlider">Speed</label><input type="range" id="speedSlider" min="1" max="10" step="0.5" value="1" aria-label="Playback speed"><span id="speedVal">1&times;</span></span>
+      <span id="speedCtl"><label for="speedSlider">Speed</label><input type="range" id="speedSlider" min="1" max="10" step="0.5" value="1" aria-label="Playback speed"><span id="speedVal">1&times;</span></span> <button class="btn" id="speedReset" title="Reset speed to 1x">Reset</button>
     </div>
     <div class="prow">
       <button class="btn" id="zoomOut" title="Zoom out">&#8722;</button>
@@ -148,11 +148,11 @@
     </div>
     <div class="prow">
       <span id="tiltCtl"><label for="tiltSlider">Tilt</label><input type="range" id="tiltSlider" min="0" max="55" step="1" value="0" aria-label="3D tilt angle"><span id="tiltVal">0&deg;</span></span>
-      <button class="btn" id="tiltBtn" title="Toggle 3D tilt">3D tilt</button>
+      <button class="btn" id="tiltBtn" title="Toggle 3D tilt">3D tilt</button> <button class="btn" id="tiltReset" title="Reset tilt to 0 degrees">Reset</button>
     </div>
     <div class="prow">
       <button class="btn" id="rotL" title="Rotate view left 15 degrees">&#8634;</button>
-      <span id="rotCtl"><label for="rotSlider">Rotate</label><input type="range" id="rotSlider" min="-180" max="180" step="1" value="0" aria-label="View rotation angle"><span id="rotVal" title="Double-click to reset rotation">0&deg;</span></span>
+      <span id="rotCtl"><label>Rotate</label> <span id="rotVal" title="Double-click to reset rotation">0&deg;</span></span> <button class="btn" id="rotReset" title="Reset rotation to 0 degrees">Reset</button>
       <button class="btn" id="rotR" title="Rotate view right 15 degrees">&#8635;</button>
     </div>
     <div class="prow">
@@ -583,11 +583,10 @@ function setRotDeg(deg) {   // absolute rotation in degrees, about the screen ce
   rotateAt(W / 2, H / 2, deg * Math.PI / 180 - rotRad);
 }
 function syncRotUI() {
-  const rs = document.getElementById("rotSlider"), rv = document.getElementById("rotVal");
-  if (!rs || !rv) return;
+  const rv = document.getElementById("rotVal");
+  if (!rv) return;
   const deg = Math.round(rotRad * 180 / Math.PI);
   rv.innerHTML = deg + "&deg;";
-  if (document.activeElement !== rs) rs.value = deg;
 }
 window.addEventListener("resize", onResize);
 fitView();
@@ -632,14 +631,32 @@ fitView();
     try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
     const multi = pointers.size > 0;
     if (multi) for (const p of pointers.values()) p.multi = true;
+    const nowD = performance.now();
+    // a press landing within 300 ms and 48 px of the previous tap is the
+    // hold of a double-tap: it becomes a one-finger zoom (Google Maps
+    // style), never a second select
+    const zoomHold = !multi && nowD - lastTap < 300 &&
+      Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 48;
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY,
-      x0: e.clientX, y0: e.clientY, t0: performance.now(), multi });
-    if (multi) followTid = null;   // a pinch is a real drag: follow ends (selection stays)
+      x0: e.clientX, y0: e.clientY, t0: nowD, multi, zoomHold,
+      ax: e.clientX, ay: e.clientY });
+    if (multi || zoomHold) followTid = null;   // a pinch or a one-finger zoom is a real gesture: follow ends (selection stays)
   });
   canvas.addEventListener("pointermove", e => {
     if (!pointers.has(e.pointerId)) return;
     const prev = pointers.get(e.pointerId);
     if (pointers.size === 1) {
+      if (prev.zoomHold) {
+        // one-finger zoom: vertical drag about the double-tap point,
+        // down = in, up = out (centre-zoom while tilted, like the wheel)
+        const dyStep = e.clientY - prev.y;
+        if (dyStep) {
+          if (tiltDeg > 0) zoomAt(W / 2, H / 2, Math.exp(dyStep * 0.004));
+          else zoomAt(prev.ax, prev.ay, Math.exp(dyStep * 0.004));
+        }
+        pointers.set(e.pointerId, { ...prev, x: e.clientX, y: e.clientY });
+        return;
+      }
       panBy(e.clientX - prev.x, e.clientY - prev.y);
       pointers.set(e.pointerId, { ...prev, x: e.clientX, y: e.clientY });
       // a real drag (not the tap that selected the train) ends follow;
@@ -661,6 +678,17 @@ fitView();
   function endPointer(e) {
     const entry = pointers.get(e.pointerId);
     const wasSingle = pointers.size === 1 && !!entry;
+    if (wasSingle && entry && entry.zoomHold) {
+      // the held second tap ends the one-finger zoom: a release within
+      // the tap slop is a plain double-tap (one zoom step); a dragged
+      // release just ends the zoom. Neither selects.
+      dropPointer(e.pointerId);
+      if (e.type === "pointerup") {
+        if (Math.hypot(e.clientX - entry.x0, e.clientY - entry.y0) <= 8) dblZoom(entry.ax, entry.ay);
+        lastTap = 0;
+      }
+      return;
+    }
     dropPointer(e.pointerId);
     if (wasSingle && e.type === "pointerup" && entry && !entry.multi &&
         performance.now() - entry.t0 < 500 &&
@@ -746,6 +774,7 @@ function setSpeed(v, fromSlider) {
 document.querySelectorAll(".speed").forEach(b => b.addEventListener("click", () =>
   setSpeed(parseFloat(b.dataset.speed), false)));
 speedSlider.addEventListener("input", () => setSpeed(parseFloat(speedSlider.value), true));
+document.getElementById("speedReset").addEventListener("click", () => setSpeed(1, false));
 const labelBtn = document.getElementById("labelBtn");
 labelBtn.addEventListener("click", () => { labelsOn = !labelsOn; labelBtn.classList.toggle("on", labelsOn); });
 const tiltSlider = document.getElementById("tiltSlider");
@@ -762,6 +791,7 @@ function setTilt(v) {
 }
 tiltSlider.addEventListener("input", () => setTilt(parseFloat(tiltSlider.value)));
 tiltBtn.addEventListener("click", () => setTilt(tiltDeg > 0 ? 0 : lastTilt));
+document.getElementById("tiltReset").addEventListener("click", () => setTilt(0));
 
 /* ---------------- collapsible control panel + rotation control ---------------- */
 const panelEl = document.getElementById("panel");
@@ -774,9 +804,8 @@ function applyPanel() {
 }
 panelToggle.addEventListener("click", () => { panelOpen = !panelOpen; applyPanel(); });
 applyPanel();
-const rotSlider = document.getElementById("rotSlider");
 const rotVal = document.getElementById("rotVal");
-rotSlider.addEventListener("input", () => setRotDeg(parseFloat(rotSlider.value)));
+document.getElementById("rotReset").addEventListener("click", () => setRotDeg(0));
 document.getElementById("rotL").addEventListener("click", () => rotateAt(W / 2, H / 2, -Math.PI / 12));
 document.getElementById("rotR").addEventListener("click", () => rotateAt(W / 2, H / 2, Math.PI / 12));
 rotVal.addEventListener("dblclick", () => setRotDeg(0));
