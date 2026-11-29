@@ -2012,6 +2012,7 @@ const locRow = document.getElementById("locRow");
 const locNote = document.getElementById("locNote");
 let locWatchId = null, locOrientOn = false, locCentered = false;
 let locFix = null, locDisp = null, locFixSimT = null;
+let locHist = [];   // recent fixes {t, lat, lon} (t in sim seconds): the rider's own trajectory, kept for boarding-aware train matching
 let locHeadTgt = null, locHeadDisp = null, locCompassAt = -Infinity, locLastFrame = null;
 const locBar = document.getElementById("locBar");
 const locBarNote = document.getElementById("locBarNote");
@@ -2052,6 +2053,8 @@ function locOnFix(pos) {
     course: (typeof c.heading === "number" && isFinite(c.heading)) ? c.heading : null,
     speed: (typeof c.speed === "number" && isFinite(c.speed)) ? c.speed : null };
   locFixSimT = simNow();
+  locHist.push({ t: locFixSimT, lat: locFix.lat, lon: locFix.lon });
+  if (locHist.length > 900) locHist.splice(0, locHist.length - 900);
   locSetState("on");
   if (!locDisp) locDisp = { lon: locFix.lon, lat: locFix.lat };
   // GPS course is the fallback heading; a fresh compass reading wins
@@ -2454,6 +2457,7 @@ function findFittingTrain(t, all, excludeTid) {
   // the truth, so the winner may be up to GPS_DIV_PROMOTED off its
   // own head and still be his train
   let best = null, bestScore = Infinity;
+  const dep = detectDeparture();
   for (const tr of all) {
     if (tr.tid === excludeTid) continue;
     const pos = tripPosition(tr, t);
@@ -2473,6 +2477,14 @@ function findFittingTrain(t, all, excludeTid) {
       const brg = bearingDegAt(path, proj.dist, pos.dir);
       const da = Math.abs(((locFix.course - brg + 540) % 360) - 180);
       if (da > 100) score += 200;
+    }
+    // among trains that fit the snapshot, prefer the one that also
+    // explains his whole ride since he boarded (shared-track case:
+    // the M's real-time position can fit a snapshot better than his
+    // J's projected one, but only the J matches his trajectory)
+    if (dep) {
+      const adj = trajectoryAdj(tr, path, dep, t);
+      if (adj.match) score = Math.min(score, adj.err);
     }
     if (score < bestScore) { bestScore = score; best = { tr, pos, path, outside }; }
   }
@@ -2550,10 +2562,76 @@ function checkGpsPending() {
     locShowNote("No fix yet");
   }
 }
+function detectDeparture() {
+  // the rider's most recent boarding, read from his own fix history:
+  // a stationary cluster (waiting on a platform: >= 12 s of fixes
+  // within 45 m) followed by a real departure - a fix >= 100 m from
+  // the cluster centre reached at train speed (>= 4 m/s between
+  // consecutive fixes) within 45 s of the wait ending. Returns
+  // {t, lat, lon} for the end of the wait, or null when the history
+  // holds no confident boarding (cold start, location freshly on):
+  // callers then fall back to the plain instantaneous match.
+  const H = locHist;
+  if (H.length < 4) return null;
+  for (let end = H.length - 1; end >= 3; end--) {
+    let start = end;
+    while (start > 0 &&
+           eqDistM(H[start - 1].lat, H[start - 1].lon, H[end].lat, H[end].lon) <= 45 &&
+           H[end].t - H[start - 1].t <= 120) start--;
+    if (H[end].t - H[start].t < 12) continue;   // a slow moment, not a wait
+    const cLat = H[end].lat, cLon = H[end].lon;
+    let departed = false;
+    for (let k = end + 1; k < H.length; k++) {
+      if (H[k].t - H[end].t > 45) break;
+      if (eqDistM(H[k].lat, H[k].lon, cLat, cLon) < 100) continue;
+      const dt = H[k].t - H[k - 1].t;
+      const step = eqDistM(H[k].lat, H[k].lon, H[k - 1].lat, H[k - 1].lon);
+      if (dt > 0 && step / dt >= 4) departed = true;
+      break;   // far from the cluster, fast or slow: this wait is decided
+    }
+    if (departed) return { t: H[end].t, lat: cLat, lon: cLon };
+    end = start;   // not a boarding: skip this cluster, look earlier
+  }
+  return null;
+}
+function trajectoryAdj(tr, path, dep, t) {
+  // how well this train's own past explains the rider's fixes since
+  // he boarded: sample up to 10 of his fixes from the departure up
+  // to just before now (the current fix is the instantaneous match's
+  // job, not the trajectory's), and for each measure the fix against
+  // where THIS train was at that moment (lateral + outside-the-
+  // consist, the findMyTrain measure). His train tracks him for the
+  // whole ride; a train that merely coincides with his current
+  // position was somewhere else minutes ago - on shared track the J
+  // and the M pass any given point minutes apart, so the trajectory
+  // separates them even though a single snapshot cannot.
+  if (!dep) return { match: false, err: 300 };
+  const fixes = [];
+  for (const f of locHist) if (f.t >= dep.t - 2 && f.t <= t - 5) fixes.push(f);
+  if (fixes.length < 3) return { match: false, err: 300 };
+  const stepN = Math.max(1, Math.floor(fixes.length / 10));
+  const totalM = consistFor(tr.r).totalM;
+  let sum = 0, n = 0;
+  for (let i = 0; i < fixes.length; i += stepN) {
+    const f = fixes[i];
+    const pos = tripPosition(tr, f.t);
+    if (!pos) { sum += 1000; n++; continue; }
+    const feedD = pos.dist + (tr._off || 0);
+    const proj = projectOntoPath(path, f.lon, f.lat, feedD, GPS_CAND_M);
+    if (!proj) { sum += 1000; n++; continue; }
+    const headC = Math.min(Math.max(feedD, 0), path.total);
+    const along = (headC - proj.dist) * pos.dir;
+    const outside = along < 0 ? -along : (along > totalM ? along - totalM : 0);
+    sum += proj.lat + outside; n++;
+  }
+  const err = n ? sum / n : 300;
+  return { match: err <= 150, err };
+}
 function findMyTrain() {
   if (!locFix) { onTrain = false; onTrainTid = null; onTrainButtonSync(); locShowNote("Location unavailable here"); return; }
   const t = simNow();
   const all = trips.concat(liveTrips);
+  const dep = detectDeparture();
   let best = null, bestScore = Infinity;
   for (const tr of all) {
     const pos = tripPosition(tr, t);
@@ -2562,24 +2640,43 @@ function findMyTrain() {
     if (!path) continue;
     const feedD = pos.dist + (tr._off || 0);
     const proj = projectOntoPath(path, locFix.lon, locFix.lat, feedD, GPS_CAND_M);
-    if (!proj || proj.lat > GPS_LATERAL_MAX) continue;
-    // the winning train is the one the rider is actually inside: a fix
-    // between its head and tail scores its bare lateral distance, a fix
-    // outside the consist pays 1000 + the along-path gap, so a following
-    // or opposing train on the same line cannot steal the match
-    const totalM = consistFor(tr.r).totalM;
-    // rendering clamps the head into the drawn segment, so measure the
-    // consist span from the clamped head as well: a train just entering
-    // the segment still physically covers its entry point, and must not
-    // lose the match to a parallel train nearby
-    const headC = Math.min(Math.max(feedD, 0), path.total);
-    const along = (headC - proj.dist) * pos.dir;   // > 0: fix behind the head
-    const outside = along < 0 ? -along : (along > totalM ? along - totalM : 0);
-    let score = proj.lat + (outside > 0 ? 1000 + outside : 0);
-    if (locFix.course !== null && locFix.speed !== null && locFix.speed > 1) {
-      const brg = bearingDegAt(path, proj.dist, pos.dir);
-      const da = Math.abs(((locFix.course - brg + 540) % 360) - 180);
-      if (da > 100) score += 200;      // travelling the other way: deprioritise
+    let score = Infinity;
+    if (proj && proj.lat <= GPS_LATERAL_MAX) {
+      // the winning train is the one the rider is actually inside: a fix
+      // between its head and tail scores its bare lateral distance, a fix
+      // outside the consist pays 1000 + the along-path gap, so a following
+      // or opposing train on the same line cannot steal the match
+      const totalM = consistFor(tr.r).totalM;
+      // rendering clamps the head into the drawn segment, so measure the
+      // consist span from the clamped head as well: a train just entering
+      // the segment still physically covers its entry point, and must not
+      // lose the match to a parallel train nearby
+      const headC = Math.min(Math.max(feedD, 0), path.total);
+      const along = (headC - proj.dist) * pos.dir;   // > 0: fix behind the head
+      const outside = along < 0 ? -along : (along > totalM ? along - totalM : 0);
+      score = proj.lat + (outside > 0 ? 1000 + outside : 0);
+      if (locFix.course !== null && locFix.speed !== null && locFix.speed > 1) {
+        const brg = bearingDegAt(path, proj.dist, pos.dir);
+        const da = Math.abs(((locFix.course - brg + 540) % 360) - 180);
+        if (da > 100) score += 200;      // travelling the other way: deprioritise
+      }
+    }
+    // boarding trajectory (Kevin, 2026-11-29): a single snapshot
+    // cannot separate two services sharing one track - the J and the
+    // M are the same rails across the Williamsburg Bridge - but his
+    // trip history can: the train he boarded has matched every fix
+    // since his platform wait ended, the other was somewhere else at
+    // those moments. A trajectory match can rescue a candidate the
+    // snapshot alone would skip (its feed position is a projection,
+    // offset from where he really is), and a trajectory mismatch
+    // buries a candidate the snapshot would have picked. When every
+    // candidate mismatches, the burial is uniform and the snapshot
+    // winner still wins - the trajectory only ever breaks ties
+    // toward the train that explains his whole ride.
+    if (dep) {
+      const adj = trajectoryAdj(tr, path, dep, t);
+      if (adj.match) score = Math.min(score, adj.err);
+      else if (adj.err > 600) score += 10000;
     }
     if (score < bestScore) { bestScore = score; best = tr; }
   }
