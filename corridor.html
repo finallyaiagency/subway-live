@@ -405,6 +405,7 @@ let tripByTid = {};
 let rtIndex = {};   // GTFS-RT trip id -> materialized trips for this service day
 let stopTripIndex = {};   // stop id -> materialized trips serving it (RT join fallback)
 const rtFlash = { prev: {} };   // GTFS-RT trip id -> {stopId, t} at the previous successful poll
+const rtDrift = { prev: {} };   // GTFS-RT trip id -> {times: {stopId: t}, pollT} at the previous successful poll (drift model, patch #10)
 let builtServiceKey = null;
 function rtKeyOf(tid) { const parts = tid.split("_"); return parts.slice(-2).join("_"); }
 function buildInstances(epochSec) {
@@ -415,6 +416,7 @@ function buildInstances(epochSec) {
   rtIndex = {};
   stopTripIndex = {};
   rtFlash.prev = {};
+  rtDrift.prev = {};
   for (const inst of DATA.trips) {
     if (!(inst[2] & info.bit)) continue;
     const pat = DATA.patterns[inst[0]];
@@ -446,14 +448,27 @@ function tripPosition(tr, t) {
   const s = tr.s;
   if (!s.length) return null;
   if (t < s[0][1] - 5 || t > s[s.length-1][2] + 5) return null;
+  // Delay drift (patch #10): an RT-fed trip is evaluated at warped
+  // plan time te = t - driftOffset(tr, t), so a train the feed keeps
+  // pushing later visibly slows between polls instead of jumping at
+  // each one. Trips with no drift state (schedule-only, or RT not
+  // yet drifted) take te === t and are bit-identical to before. The
+  // clamp keeps te inside the window checked above, so a warped
+  // train can never be warped out of existence at the trip ends.
+  let te = t;
+  if (tr._drift) {
+    te = t - driftOffset(tr, t);
+    const lo = s[0][1] - 5, hi = s[s.length-1][2] + 5;
+    if (te < lo) te = lo; else if (te > hi) te = hi;
+  }
   for (let i = 0; i < s.length; i++) {
-    if (t >= s[i][1] && t <= s[i][2]) {
+    if (te >= s[i][1] && te <= s[i][2]) {
       const dir = (i < s.length-1) ? Math.sign(s[i+1][0]-s[i][0]) : (i > 0 ? Math.sign(s[i][0]-s[i-1][0]) : 1);
       return { dist: s[i][0], dir: dir || 1, atStation: true };
     }
-    if (i < s.length-1 && t > s[i][2] && t < s[i+1][1]) {
+    if (i < s.length-1 && te > s[i][2] && te < s[i+1][1]) {
       const span = s[i+1][1] - s[i][2];
-      const u = span > 0 ? (t - s[i][2]) / span : 1;
+      const u = span > 0 ? (te - s[i][2]) / span : 1;
       const e = smooth(Math.max(0, Math.min(1, u)));
       return { dist: s[i][0] + (s[i+1][0]-s[i][0]) * e,
                dir: Math.sign(s[i+1][0]-s[i][0]) || 1, atStation: false };
@@ -1551,7 +1566,7 @@ function buildLiveTrip(rt) {
   return null;
 }
 
-function correctScheduled(rt) {
+function correctScheduled(rt, dd) {
   // Find this service day's materialized instance for the RT trip and fold
   // its realtime stop times in. Candidates sharing the RT key (same start
   // time + shape on different service types) are disambiguated by whichever
@@ -1589,6 +1604,11 @@ function correctScheduled(rt) {
     if (stop) { if (u.arr) stop[1] = u.arr; if (u.dep) stop[2] = u.dep; }
   }
   enforceMonotonic(best.s);
+  // Rebase the drift model onto the fresh times BEFORE the
+  // after-position is taken (patch #10): the jump noteTrajChange
+  // damps is then only the part of this re-anchor the drift model
+  // failed to predict, not the whole of it.
+  if (dd) noteDrift(best, dd, simNow(), rt.tripId);
   noteTrajChange(best, beforePos, tripPosition(best, simNow()));
   return best;
 }
@@ -1635,6 +1655,91 @@ function flashPhase(tr) {
   return age < 0 || age >= FLASH_MS ? 0 : age / FLASH_MS;
 }
 
+/* ------------- delay-drift speed model -------------
+   Kevin: "Use error when updating that typically backs up trains
+   to better estimate speed." When a poll re-anchors a trip later
+   than the previous poll predicted, that lateness usually keeps
+   growing (trains bunch). Before this patch the page folded the
+   new times in and then ran at nominal plan speed until the next
+   poll, so a backing-up train ran at full speed for 15 s and
+   then slid backward at every update. Now each RT-matched trip
+   carries tr._drift = { key, rate, t0, base } and tripPosition
+   evaluates it at warped plan time te = t - driftOffset(tr, t):
+   rendered speed = plan speed * (1 - rate), where rate is the
+   trip's estimated lateness growth (seconds lost per second
+   travelled). rtDriftDelta measures each poll's re-anchor delta
+   at the trip's earliest timed stop (the tick's anchor; if that
+   stop advanced between polls, the earliest stop timed in both
+   polls), noteDrift folds it into the rate (EMA: adopt bunching
+   at alpha 0.5, decay toward on-time/recovering at alpha 0.75)
+   and rebases the warp onto the just-folded plan, so the glide
+   only ever absorbs the unpredicted residue. First sightings
+   set no drift; schedule-only trips never enter here; rate < 1
+   means the warp can slow a train to a crawl but never move it
+   backward. Full formulation + clamps: patch_drift.py header. */
+const DRIFT_Q_MIN = -0.25, DRIFT_Q_MAX = 1.0;         // per-poll instantaneous rate clamp
+const DRIFT_RATE_MIN = -0.10, DRIFT_RATE_MAX = 0.50;  // adopted rate clamp (s lost per s travelled)
+const DRIFT_OFF_MIN = -30, DRIFT_OFF_MAX = 240;       // applied warp offset clamp (sim seconds)
+const DRIFT_ALPHA_UP = 0.5, DRIFT_ALPHA_DOWN = 0.75;  // EMA adoption / decay
+const DRIFT_MIN_ELAPSED = 5;                          // polls closer than this (sim s) do not re-estimate the rate
+function driftOffset(tr, t) {
+  const d = tr._drift;
+  if (!d) return 0;
+  let off = d.base + d.rate * (t - d.t0);
+  if (off > DRIFT_OFF_MAX) off = DRIFT_OFF_MAX;
+  if (off < DRIFT_OFF_MIN) off = DRIFT_OFF_MIN;
+  return off;
+}
+function rtDriftDelta(rt) {
+  // Predicted times for every timed update in this poll, kept for
+  // the next poll's delta (all stops, not just the anchor: when
+  // the anchor stop advances, the next one was timed last poll).
+  const times = {};
+  for (const u of rt.updates) {
+    const t = u.arr || u.dep;
+    if (t) times[u.stopId] = t;
+  }
+  const prev = rtDrift.prev[rt.tripId];
+  const now = simNow();
+  rtDrift.prev[rt.tripId] = { times, pollT: now };
+  if (!prev) return null;                       // first sighting: nothing to measure
+  const f = rtFirstUpdate(rt);
+  if (!f) return null;
+  let delta = null;
+  if (prev.times[f.stopId] != null) {
+    delta = f.t - prev.times[f.stopId];
+  } else {
+    // The anchor stop advanced between polls (the train was
+    // reported past it): use the earliest stop this poll times
+    // that the previous poll also timed.
+    let bestT = Infinity;
+    for (const u of rt.updates) {
+      const t = u.arr || u.dep;
+      if (t && prev.times[u.stopId] != null && t < bestT) { bestT = t; delta = t - prev.times[u.stopId]; }
+    }
+  }
+  if (delta === null) return null;
+  return { delta, elapsed: now - prev.pollT };
+}
+function noteDrift(tr, dd, now, key) {
+  if (!tr._drift || tr._drift.key !== key) tr._drift = { key, rate: 0, t0: now, base: 0 };
+  const d = tr._drift;
+  if (dd.elapsed >= DRIFT_MIN_ELAPSED) {
+    let q = dd.delta / dd.elapsed;
+    if (q > DRIFT_Q_MAX) q = DRIFT_Q_MAX;
+    if (q < DRIFT_Q_MIN) q = DRIFT_Q_MIN;
+    const alpha = q > 0 ? DRIFT_ALPHA_UP : DRIFT_ALPHA_DOWN;
+    d.rate += alpha * (q - d.rate);
+    if (d.rate > DRIFT_RATE_MAX) d.rate = DRIFT_RATE_MAX;
+    if (d.rate < DRIFT_RATE_MIN) d.rate = DRIFT_RATE_MIN;
+  }
+  // Rebase onto the plan that was just folded: its times already
+  // carry the lateness the feed just reported, so the warp
+  // restarts from zero at this poll and grows from here.
+  d.base = 0;
+  d.t0 = now;
+}
+
 async function pollLive() {
   try {
     const results = await Promise.all(FEED_URLS.map(u => fetchFeed(u)));
@@ -1643,7 +1748,8 @@ async function pollLive() {
     for (const buf of results) {
       for (const rt of decodeFeed(buf)) {
         const confirmed = rtConfirmed(rt);
-        const ctr = correctScheduled(rt);
+        const dd = rtDriftDelta(rt);
+        const ctr = correctScheduled(rt, dd);
         if (ctr) {
           updated++;
           if (confirmed) markFlash(ctr);
@@ -1655,6 +1761,7 @@ async function pollLive() {
             else { const ex = liveTrips.find(t => t.tid === nt.tid);
                    const bp = tripPosition(ex, simNow());
                    ex.s = nt.s;
+                   if (dd) noteDrift(ex, dd, simNow(), rt.tripId);
                    noteTrajChange(ex, bp, tripPosition(ex, simNow()));
                    if (confirmed) markFlash(ex); }
           }
