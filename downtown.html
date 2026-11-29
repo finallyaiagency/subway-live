@@ -906,12 +906,40 @@ function roundRectPath(x, y, w, h, r) {
   ctx.arcTo(x, y, x + w, y, r);
   ctx.closePath();
 }
-const CAR_ZOOM_MIN_PX = 12;  // draw individual cars once a car is this long on screen
+const CAR_ZOOM_MIN_PX = 12;  // full car bodies (roof band, seams) once a car is this long on screen
 const CAR_DETAIL_MAX = 14;   // full roof detail for at most this many trains per frame
-function drawConsist(path, headDist, dir, spec, alpha, detail, clsFilter, selected, tid) {
+// Consist visibility (Kevin, 2026-11-28): keep ALL of a train's cars
+// drawn while zooming out until the whole consist's on-screen length
+// shrinks to about one train indicator. The marker pill drawn in
+// marker mode is 15 px long, so the mode switch is on TOTAL consist
+// px vs that 15 px, per train (an 8-car J and a 10-car A cross at
+// different zooms). Hysteresis band +/-15% around the 15 px nominal
+// threshold (enter cars at 17.25 px, drop to marker below 12.75 px),
+// state kept on the trip (tr._cm), so a train hovering at the
+// boundary zoom does not flicker between modes.
+const INDICATOR_LEN_PX = 15;                       // marker pill length, px
+const CONSIST_ENTER_PX = INDICATOR_LEN_PX * 1.15;  // 17.25 px: marker -> cars
+const CONSIST_EXIT_PX = INDICATOR_LEN_PX * 0.85;   // 12.75 px: cars -> marker
+// Per-frame render tallies (also read by the test harness):
+// trains drawn per mode, and individual cars drawn.
+const renderStats = { marker: 0, simple: 0, full: 0, cars: 0 };
+const frameModes = {};   // tid -> 0 marker, 1 simple cars, 2 full cars (this frame)
+// Render mode for one train at the current zoom: 0 marker pill,
+// 1 simple cars, 2 full cars. Hysteresis state lives on the trip.
+function trainRenderMode(tr, spec, mpp) {
+  const totalPx = spec.totalM / mpp;
+  if (tr._cm) { if (totalPx < CONSIST_EXIT_PX) tr._cm = false; }
+  else if (totalPx >= CONSIST_ENTER_PX) tr._cm = true;
+  if (!tr._cm) return 0;
+  return spec.carLenM / mpp >= CAR_ZOOM_MIN_PX ? 2 : 1;
+}
+function drawConsist(path, headDist, dir, spec, alpha, detail, clsFilter, selected, tid, simple) {
   const mpp = metersPerPx();
   const cars = consistLayout(path, headDist, dir, spec);
-  if (tid !== undefined && tid !== null) {
+  // Simple grade skips the slew-limit bookkeeping: at a few px per
+  // car, heading slew is sub-pixel, and this halves the per-car
+  // state work when hundreds of consists are on screen.
+  if (!simple && tid !== undefined && tid !== null) {
     for (let i = 0; i < cars.length; i++) {
       const key = tid + "|" + i, prev = slewState.get(key);
       if (prev && frameT > prev.t) {
@@ -941,10 +969,27 @@ function drawConsist(path, headDist, dir, spec, alpha, detail, clsFilter, select
     if (car.mx < -margin || car.mx > W + margin || car.my < -margin || car.my > H + margin) continue;
     const chordPx = Math.hypot(car.bx - car.ax, car.by - car.ay);
     const bodyPx = chordPx + 2 * insetPx;
+    renderStats.cars++;
     ctx.save();
     ctx.translate(car.mx, car.my);
     ctx.rotate(car.ang);
     const hl = bodyPx / 2, hw = widPx / 2, r = Math.min(3, widPx * 0.22);
+    if (simple) {
+      // Plain segmented body: one fill per car, no roof band, seams
+      // or boxes - at this size the gaps between cars are what
+      // reads. Min 2 px tall so the consist still reads at the
+      // smallest sizes (the true width there is under 1 px).
+      // Selection still outlines every car in amber.
+      const sw = Math.max(widPx, 2);
+      ctx.fillStyle = "#ccd0d5";
+      ctx.fillRect(-hl, -sw / 2, bodyPx, sw);
+      if (selected) {
+        ctx.lineWidth = 2.5; ctx.strokeStyle = "#ffcf4d";
+        ctx.strokeRect(-hl, -sw / 2, bodyPx, sw);
+      }
+      ctx.restore();
+      continue;
+    }
     // body: stainless roof (the top-down view)
     roundRectPath(-hl, -hw, bodyPx, widPx, r);
     ctx.fillStyle = "#ccd0d5"; ctx.fill();
@@ -1258,6 +1303,8 @@ function draw(t) {
     }
   }
   const mpp = metersPerPx();
+  renderStats.marker = 0; renderStats.simple = 0; renderStats.full = 0; renderStats.cars = 0;
+  for (const k in frameModes) delete frameModes[k];
   const items = [];
   for (const tr of all) {
     const pos = tripPosition(tr, t);
@@ -1269,7 +1316,7 @@ function draw(t) {
     const hp = pointAt(path, rDist);
     const [hx, hy] = toXY(hp.lon, hp.lat);
     if (hx >= -20 && hx <= W + 20 && hy >= -20 && hy <= H + 20) count++;
-    items.push({ tr, pos, path, rDist, hx, hy });
+    items.push({ tr, pos, path, rDist, hx, hy, mode: trainRenderMode(tr, consistFor(tr.r), mpp) });
   }
   // ---- screen-space tap targets for train selection (rebuilt each frame).
   // Car-mode trains are sampled along the whole consist, so a tap on any
@@ -1281,7 +1328,7 @@ function draw(t) {
     if (it.hx < -trainPx - 40 || it.hx > W + trainPx + 40 ||
         it.hy < -trainPx - 40 || it.hy > H + trainPx + 40) continue;
     const pts = [];
-    if (spec.carLenM / mpp >= CAR_ZOOM_MIN_PX) {
+    if (it.mode > 0) {
       const nSeg = Math.max(2, Math.ceil(trainPx / 18));
       for (let k = 0; k <= nSeg; k++) {
         const p = pointAt(it.path, it.rDist - it.pos.dir * spec.totalM * (k / nSeg));
@@ -1295,7 +1342,7 @@ function draw(t) {
   }
   // Car-level detail budget: full roof detail only for the CAR_DETAIL_MAX
   // car-mode trains nearest the screen center; the rest get plain car bodies.
-  const carItems = items.filter(it => consistFor(it.tr.r).carLenM / mpp >= CAR_ZOOM_MIN_PX);
+  const carItems = items.filter(it => it.mode === 2);
   let detailSet = null;
   if (carItems.length > CAR_DETAIL_MAX) {
     detailSet = new Set(carItems.slice()
@@ -1310,12 +1357,22 @@ function draw(t) {
       const trainPx = spec.totalM / mpp;
       if (it.hx < -trainPx - 40 || it.hx > W + trainPx + 40 ||
           it.hy < -trainPx - 40 || it.hy > H + trainPx + 40) continue;
-      if (spec.carLenM / mpp >= CAR_ZOOM_MIN_PX) {
+      if (it.mode === 2) {
+        if (frameModes[it.tr.tid] === undefined) { frameModes[it.tr.tid] = 2; renderStats.full++; }
         drawConsist(it.path, it.rDist, it.pos.dir, spec, alpha,
-                    !detailSet || detailSet.has(it.tr), clsFilter, it.tr.tid === selTid, it.tr.tid);
+                    !detailSet || detailSet.has(it.tr), clsFilter, it.tr.tid === selTid, it.tr.tid, false);
+      } else if (it.mode === 1) {
+        // Simple cars: the whole train takes the class of its middle
+        // (the marker-mode rule), checked here so the consist layout
+        // cost is only paid in the pass that actually draws it.
+        if (segClassAt(it.path, it.rDist - it.pos.dir * spec.totalM / 2) !== clsFilter) continue;
+        if (frameModes[it.tr.tid] === undefined) { frameModes[it.tr.tid] = 1; renderStats.simple++; }
+        drawConsist(it.path, it.rDist, it.pos.dir, spec, alpha,
+                    false, -1, it.tr.tid === selTid, it.tr.tid, true);
       } else {
         // low zoom: glowing pill; the whole train takes the class of its middle
         if (segClassAt(it.path, it.rDist - it.pos.dir * spec.totalM / 2) !== clsFilter) continue;
+        if (frameModes[it.tr.tid] === undefined) { frameModes[it.tr.tid] = 0; renderStats.marker++; }
         const p2 = pointAt(it.path, it.rDist + it.pos.dir * 20);
         const [x2, y2] = toXY(p2.lon, p2.lat);
         const ang = Math.atan2(y2 - it.hy, x2 - it.hx);
@@ -1430,7 +1487,7 @@ function draw(t) {
     // one ring at the head: around the pill in marker mode; in car
     // mode sized to hug the head car. No fill, no wash, no glow.
     let r0 = 9;
-    if (spec.carLenM / mpp >= CAR_ZOOM_MIN_PX)
+    if (it.mode === 2)
       r0 = Math.max(r0, spec.carWidM / mpp / 2 + 3);
     ctx.beginPath(); ctx.arc(it.hx, it.hy, r0 + 6 * flashPhase(it.tr), 0, Math.PI * 2);
     ctx.globalAlpha = 0.9 * pulse; ctx.lineWidth = 2; ctx.strokeStyle = FLASH_COLOR; ctx.stroke();
