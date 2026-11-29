@@ -1478,7 +1478,7 @@ function draw(t) {
       if (x < -10 || x > W + 10 || y < -10 || y > H + 10) continue;
       ctx.beginPath();
       ctx.fillStyle = "#3a3a3a";
-      ctx.arc(x, y, (st.routes.length > 1 ? 2.8 : 2.1) * stScale, 0, Math.PI * 2);
+      ctx.arc(x, y, (st.routes.length > 1 ? 1.4 : 1.05) * stScale, 0, Math.PI * 2);
       ctx.fill();
       ctx.lineWidth = 1;
       ctx.strokeStyle = "rgba(235,235,235,0.8)";   // light hairline: dark dot still reads on dark water
@@ -1486,13 +1486,13 @@ function draw(t) {
     }
     const showLabels = labelsOn || metersPerPx() < 4;  // high zoom: always name stations in view
     if (showLabels) {
-      ctx.font = "10px -apple-system, 'Helvetica Neue', Arial, sans-serif";
+      ctx.font = "20px -apple-system, 'Helvetica Neue', Arial, sans-serif";
       ctx.lineWidth = 2.5;
       ctx.strokeStyle = "rgba(240,240,240,0.55)";   // pale halo: dark labels stay legible on any layer
       ctx.fillStyle = "#2e2e2e";
       for (const st of DATA.stations) {
         const [x, y] = toXY(st.lon, st.lat);
-        if (x < -90 || x > W + 10 || y < -10 || y > H + 10) continue;
+        if (x < -190 || x > W + 10 || y < -10 || y > H + 10) continue;
         ctx.strokeText(st.name, x + 5, y - 4);
         ctx.fillText(st.name, x + 5, y - 4);
       }
