@@ -2245,10 +2245,14 @@ const GPS_AGREE_SPEED_FRAC = 0.25;// GPS speed within this fraction of the train
 const GPS_SPEED_WIN_S = 10;       // train-speed sampling window (sim s)
 const GPS_DIV_PROMOTED = 800;     // divergence gate while promoted (vs GPS_DIV_MAX)
 const GPS_RATE_PROMOTED = 60;     // correction rate while promoted, m/s (vs GPS_RATE)
+const GPS_SWAP_AFTER_S = 10;      // locked train not fitting the fix for this long (sim s) triggers a wrong-train swap scan
 let onTrain = false;              // On Train mode engaged
 let onTrainTid = null;            // the locked trip while the mode is on
 let gpsPromoted = false;          // sustained-agreement promotion is active
 let gpsAgreeSince = null;         // sim time continuous agreement began
+let onTrainBadSince = null;       // sim time the locked train's path stopped passing the fix (demoted state)
+let gpsLatSince = null;           // sim time the anchored fix went laterally off the locked train's path
+let lastSwapScan = -Infinity;     // sim time of the last wrong-train swap scan (throttle)
 let gpsAnchorTid = null;       // tid of the GPS-anchored trip (== onTrainTid while anchored)
 let gpsAnchorObj = null;       // the trip object the anchor state belongs to
 let gpsAnchorBias = 0;         // rider's along-path offset from the head, fixed at anchor time
@@ -2316,6 +2320,7 @@ function dropGpsAnchor(lost) {
   if (lost && !inMode) { gpsLostTid = gpsAnchorTid; gpsLostAt = simNow(); }
   if (gpsAnchorObj) gpsEaseTrip = gpsAnchorObj;
   gpsAnchorTid = null; gpsAnchorObj = null; gpsAnchorLive = false; gpsDivSince = null;
+  gpsLatSince = null;
   gpsPromoted = false; gpsAgreeSince = null;
   onTrainButtonSync();
   chipLastLabel = null;
@@ -2372,12 +2377,26 @@ function updateGpsAnchor(t, dtSim, all) {
     } else { gpsAgreeSince = null; gpsPromoted = false; }
   } else { gpsAgreeSince = null; gpsPromoted = false; }
   const divGate = gpsPromoted ? GPS_DIV_PROMOTED : GPS_DIV_MAX;
-  if (!proj || proj.lat > GPS_LATERAL_MAX || Math.abs(div) > divGate) {
+  // lateral failure (the fix is no longer anywhere near the locked
+  // train's PATH) is the wrong-train signature; a pure along-path
+  // divergence with the fix still on the path is just a lagging
+  // feed, and must never trigger a swap
+  const lateralBad = !proj || proj.lat > GPS_LATERAL_MAX;
+  if (lateralBad) { if (gpsLatSince === null) gpsLatSince = t; }
+  else gpsLatSince = null;
+  if (lateralBad || Math.abs(div) > divGate) {
     if (gpsDivSince === null) gpsDivSince = t;
     if (t - gpsDivSince > GPS_DIV_HOLD) dropGpsAnchor(true);
+    // wrong-train recovery: his GPS has physically left the locked
+    // train's track (e.g. On Train locked an M on the Williamsburg
+    // Bridge segment it shares with his J, and the two split at
+    // Essex St) - hand the lock to a train that fits, well before
+    // the drop
+    else if (onTrain && gpsAnchorTid === onTrainTid && lateralBad &&
+             t - gpsLatSince >= GPS_SWAP_AFTER_S) maybeSwapTrain(t, all);
     return;                            // hold the last correction while diverged
   }
-  gpsDivSince = null;
+  gpsDivSince = null; gpsLatSince = null;
   gpsAnchorLive = true;
   const target = Math.max(-divGate, Math.min(divGate, div));
   const cur = tr._gpsOff || 0;
@@ -2413,6 +2432,7 @@ function onTrainRelease() {
   // and nothing re-engages on its own afterwards - no pending
   // find, and tap-selects never anchor outside the mode
   onTrain = false; onTrainTid = null;
+  onTrainBadSince = null;
   gpsPendingFind = false;
   gpsPromoted = false; gpsAgreeSince = null;
   dropGpsAnchor(false);
@@ -2426,6 +2446,73 @@ function endOnTrainRun() {
   onTrainRelease();
   locShowNote("On Train off \u2014 your train's run has ended", "info");
 }
+function findFittingTrain(t, all, excludeTid) {
+  // a train other than the locked one that the current fix actually
+  // fits, scored exactly like findMyTrain (a fix inside the consist
+  // beats one merely near it), plus the promoted along-path envelope:
+  // a timetable-projected feed (J/Z) can sit hundreds of metres from
+  // the truth, so the winner may be up to GPS_DIV_PROMOTED off its
+  // own head and still be his train
+  let best = null, bestScore = Infinity;
+  for (const tr of all) {
+    if (tr.tid === excludeTid) continue;
+    const pos = tripPosition(tr, t);
+    if (!pos) continue;
+    const path = PATHS[tr.r + "|" + tr.d];
+    if (!path) continue;
+    const feedD = pos.dist + (tr._off || 0);
+    const proj = projectOntoPath(path, locFix.lon, locFix.lat, feedD, GPS_CAND_M);
+    if (!proj || proj.lat > GPS_LATERAL_MAX) continue;
+    if (Math.abs(proj.dist - feedD) > GPS_DIV_PROMOTED) continue;
+    const totalM = consistFor(tr.r).totalM;
+    const headC = Math.min(Math.max(feedD, 0), path.total);
+    const along = (headC - proj.dist) * pos.dir;
+    const outside = along < 0 ? -along : (along > totalM ? along - totalM : 0);
+    let score = proj.lat + (outside > 0 ? 1000 + outside : 0);
+    if (locFix.course !== null && locFix.speed !== null && locFix.speed > 1) {
+      const brg = bearingDegAt(path, proj.dist, pos.dir);
+      const da = Math.abs(((locFix.course - brg + 540) % 360) - 180);
+      if (da > 100) score += 200;
+    }
+    if (score < bestScore) { bestScore = score; best = { tr, pos, path, outside }; }
+  }
+  return best;
+}
+function swapOnTrainLock(fit) {
+  // hand the On Train lock to the train that fits: the old train's
+  // correction glides back to its feed position, the new train
+  // anchors fresh, and the chip/follow follow the selection
+  if (gpsAnchorObj) gpsEaseTrip = gpsAnchorObj;
+  gpsAnchorTid = null; gpsAnchorObj = null; gpsAnchorLive = false;
+  gpsDivSince = null; gpsLatSince = null; gpsPromoted = false; gpsAgreeSince = null;
+  onTrainTid = fit.tr.tid;   // set the lock BEFORE selecting, as in findMyTrain
+  selectTrain(fit.tr.tid);
+  gpsAnchorTid = fit.tr.tid;
+  gpsLostTid = null; gpsLostAt = null;
+  initGpsAnchor(fit.tr, fit.pos, fit.path);
+  onTrainBadSince = null;
+  onTrainButtonSync();
+  chipLastLabel = null;
+}
+function maybeSwapTrain(t, all) {
+  // throttled scan, and a conservative accept rule: the winner must
+  // either contain the fix inside its consist, or be a different
+  // service from the locked train (the shared-track case: J vs M on
+  // the same rails is undecidable by GPS until the paths split, and
+  // a same-service follower must never steal the lock)
+  if (!locFix || t - lastSwapScan < 2) return false;
+  lastSwapScan = t;
+  const locked = all.find(x => x.tid === onTrainTid);
+  const fit = findFittingTrain(t, all, onTrainTid);
+  if (!fit) return false;
+  if (!(fit.outside === 0 || (locked && fit.tr.r !== locked.r))) return false;
+  swapOnTrainLock(fit);
+  return true;
+}
+function noteOnTrainBadFit(t, all) {
+  if (onTrainBadSince === null) onTrainBadSince = t;
+  if (t - onTrainBadSince >= GPS_SWAP_AFTER_S) maybeSwapTrain(t, all);
+}
 function updateOnTrain(t, dtSim, all) {
   // per-frame On Train bookkeeping: run-end detection, plus
   // re-anchoring after a demotion while the mode stays armed
@@ -2438,7 +2525,8 @@ function updateOnTrain(t, dtSim, all) {
   if (!path) return;
   const feedD = opos.dist + (otr._off || 0);
   const proj = projectOntoPath(path, locFix.lon, locFix.lat, feedD + gpsAnchorBias, GPS_SEARCH_M);
-  if (!proj || proj.lat > GPS_LATERAL_MAX) return;
+  if (!proj || proj.lat > GPS_LATERAL_MAX) { noteOnTrainBadFit(t, all); return; }
+  onTrainBadSince = null;   // the locked train's path still passes the fix: any divergence from here is along-path (feed lag), never a swap
   const div = (proj.dist - gpsAnchorBias) - feedD;
   // a fix that already agrees with the train earns the wider
   // promoted gate for the re-anchor itself: a badly lagging feed
@@ -2498,6 +2586,7 @@ function findMyTrain() {
   if (!best) { onTrain = false; onTrainTid = null; onTrainButtonSync(); locShowNote("No train found near your position"); return; }
   locShowNote(null);
   onTrainTid = best.tid;   // set the lock BEFORE selecting, so selectTrain treats it as his train
+  onTrainBadSince = null;
   selectTrain(best.tid);
   gpsAnchorTid = best.tid;
   gpsLostTid = null; gpsLostAt = null;
