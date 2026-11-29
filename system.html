@@ -2246,6 +2246,8 @@ const GPS_SPEED_WIN_S = 10;       // train-speed sampling window (sim s)
 const GPS_DIV_PROMOTED = 800;     // divergence gate while promoted (vs GPS_DIV_MAX)
 const GPS_RATE_PROMOTED = 60;     // correction rate while promoted, m/s (vs GPS_RATE)
 const GPS_SWAP_AFTER_S = 10;      // locked train not fitting the fix for this long (sim s) triggers a wrong-train swap scan
+const GPS_TRAJ_AUDIT_S = 15;      // interval (sim s) of the periodic trajectory audit of the lock
+const GPS_TRAJ_MIN_SPAN_S = 40;   // fix-history span (sim s) the audit needs before it may move a lock
 let onTrain = false;              // On Train mode engaged
 let onTrainTid = null;            // the locked trip while the mode is on
 let gpsPromoted = false;          // sustained-agreement promotion is active
@@ -2253,6 +2255,7 @@ let gpsAgreeSince = null;         // sim time continuous agreement began
 let onTrainBadSince = null;       // sim time the locked train's path stopped passing the fix (demoted state)
 let gpsLatSince = null;           // sim time the anchored fix went laterally off the locked train's path
 let lastSwapScan = -Infinity;     // sim time of the last wrong-train swap scan (throttle)
+let lastTrajAudit = -Infinity, lastTrajAuditTid = null;   // trajectory audit throttle, keyed to the locked trip
 let gpsAnchorTid = null;       // tid of the GPS-anchored trip (== onTrainTid while anchored)
 let gpsAnchorObj = null;       // the trip object the anchor state belongs to
 let gpsAnchorBias = 0;         // rider's along-path offset from the head, fixed at anchor time
@@ -2396,6 +2399,7 @@ function updateGpsAnchor(t, dtSim, all) {
              t - gpsLatSince >= GPS_SWAP_AFTER_S) maybeSwapTrain(t, all);
     return;                            // hold the last correction while diverged
   }
+  maybeTrajAudit(tr, path, t, all);
   gpsDivSince = null; gpsLatSince = null;
   gpsAnchorLive = true;
   const target = Math.max(-divGate, Math.min(divGate, div));
@@ -2503,6 +2507,40 @@ function swapOnTrainLock(fit) {
   onTrainButtonSync();
   chipLastLabel = null;
 }
+function maybeTrajAudit(tr, path, t, all) {
+  // periodic trajectory audit of the lock (Kevin, 2026-11-29: the
+  // page said R while he rode an N up Broadway). On shared track
+  // the wrong train can fit every snapshot - its projected consist
+  // overlaps his position - so the lateral-failure swap never
+  // fires, and the two services may not split for miles. But the
+  // wrong train cannot fit his HISTORY: the two run a headway
+  // apart, and only his own train's positions track his fixes over
+  // the last minute. Once a full minute of fixes exists, re-score:
+  // if another train trajectory-matches and the locked one clearly
+  // does not, hand the lock over - no tap needed. This is also
+  // what recovers a mid-ride page reload on a shared segment,
+  // where the boarding history the find relies on was wiped.
+  if (onTrainTid !== lastTrajAuditTid) { lastTrajAuditTid = onTrainTid; lastTrajAudit = -Infinity; }
+  if (t - lastTrajAudit < GPS_TRAJ_AUDIT_S) return;
+  const H = locHist;
+  if (H.length < 4) return;
+  const newest = H[H.length - 1];
+  if (t - newest.t > GPS_FIX_MAX_AGE) return;
+  let oldest = null;
+  for (const f of H) { if (f.t >= t - 180) { oldest = f; break; } }
+  if (!oldest || newest.t - oldest.t < GPS_TRAJ_MIN_SPAN_S) return;
+  lastTrajAudit = t;
+  const dep = detectDeparture();
+  const mine = trajectoryAdj(tr, path, dep, t);
+  if (mine.match) return;                    // his train explains the ride: keep it
+  const win = findFittingTrain(t, all, onTrainTid);
+  if (!win) return;
+  const theirs = trajectoryAdj(win.tr, win.path, dep, t);
+  if (!theirs.match) return;
+  if (mine.err - theirs.err < 150) return;   // not decisive: keep the lock
+  if (!(win.outside === 0 || win.tr.r !== tr.r)) return;
+  swapOnTrainLock(win);
+}
 function maybeSwapTrain(t, all) {
   // throttled scan, and a conservative accept rule: the winner must
   // either contain the fix inside its consist, or be a different
@@ -2602,10 +2640,17 @@ function trajectoryAdj(tr, path, dep, t) {
   // position was somewhere else minutes ago - on shared track the J
   // and the M pass any given point minutes apart, so the trajectory
   // separates them even though a single snapshot cannot.
-  if (!dep) return { match: false, err: 300 };
+  // With no boarding in the history (the page was reloaded mid-ride
+  // and the wait went with it) the last 150 s of fixes stand in for
+  // the boarding window, trusted only when they span >= 25 s.
   const fixes = [];
-  for (const f of locHist) if (f.t >= dep.t - 2 && f.t <= t - 5) fixes.push(f);
-  if (fixes.length < 3) return { match: false, err: 300 };
+  if (dep) {
+    for (const f of locHist) if (f.t >= dep.t - 2 && f.t <= t - 5) fixes.push(f);
+    if (fixes.length < 3) return { match: false, err: 300 };
+  } else {
+    for (const f of locHist) if (f.t >= t - 150 && f.t <= t - 5) fixes.push(f);
+    if (fixes.length < 3 || fixes[fixes.length - 1].t - fixes[0].t < 25) return { match: false, err: 300 };
+  }
   const stepN = Math.max(1, Math.floor(fixes.length / 10));
   const totalM = consistFor(tr.r).totalM;
   let sum = 0, n = 0;
