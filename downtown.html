@@ -167,7 +167,7 @@
   <div id="essentialBar">
     <button class="btn" id="playBtn" title="Play / pause (space)">&#10074;&#10074; Pause</button>
     <button class="btn" id="locateBtn" title="Show my position"><span id="locDot"></span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="vertical-align:-2px" aria-hidden="true"><circle cx="12" cy="12" r="6.2"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><path d="M12 1.8v4M12 18.2v4M1.8 12h4M18.2 12h4"/></svg> Locate</button>
-    <button class="btn" id="myTrainBtn" title="Find the train I am on - correct its position with my GPS">My Train</button>
+    <button class="btn" id="myTrainBtn" title="On Train: lock onto the train I am on and correct its position with my GPS - tap again when I get off">On Train</button>
     <button class="btn" id="legendBtn" title="Show legend">Legend</button>
     <button class="btn" id="panelToggle" title="Show / hide controls" aria-expanded="true">Controls &#9662;</button>
   </div>
@@ -1868,20 +1868,23 @@ const chipText = document.getElementById("chipText");
 const chipFollowBtn = document.getElementById("chipFollowBtn");
 let chipLastLabel = null, chipLastFollow = null;
 function clearSelection() {
+  // in On Train mode there are no hidden states: anything that used
+  // to clear the anchored selection (the chip's x, the selected or
+  // followed trip vanishing) turns the mode fully OFF instead
+  if (onTrain) { onTrainRelease(); return; }
   dropGpsAnchor(false);
   selTid = null; followTid = null; chipLastLabel = null;
   if (chipEl) chipEl.style.display = "none";
 }
 function selectTrain(tid) {
-  if (tid !== gpsAnchorTid) dropGpsAnchor(false);
-  selTid = tid; followTid = tid; chipLastLabel = null;
+  if (!onTrain && tid !== gpsAnchorTid) dropGpsAnchor(false);
+  selTid = tid; chipLastLabel = null;
   if (chipEl) chipEl.style.display = "flex";
-  // selecting the train you are sitting in by hand anchors it too;
-  // a selection that does not contain the fix stays on the feed
-  if (tid !== gpsAnchorTid) {
-    const tr = trips.concat(liveTrips).find(x => x.tid === tid);
-    if (tr) tryGpsAnchor(tr);
-  }
+  // Anchoring happens ONLY inside On Train mode (Kevin, 2026-11-28):
+  // a manual tap-select never anchors. In On Train mode, selecting
+  // another train is view-only - the anchor and the follow target
+  // stay on his train; selecting his own train follows it as usual.
+  if (!onTrain || tid === onTrainTid) followTid = tid;
 }
 function handleTap(x, y) {
   if (swallowTap) { swallowTap = false; return; }   // the tap that closed the legend
@@ -1893,6 +1896,7 @@ function handleTap(x, y) {
     }
   }
   if (best) selectTrain(best.tid);
+  else if (onTrain && onTrainTid) selectTrain(onTrainTid);   // empty tap in On Train mode: back to his train
   else clearSelection();
 }
 function stationNameForStop(sid) {
@@ -1914,11 +1918,24 @@ function updateChip(t) {
   let label = tr.r + " \u00b7 toward " + (term || "terminus") +
     (next ? " \u00b7 next: " + next : " \u00b7 end of line") +
     (followTid ? " \u00b7 Following" : " \u00b7 Selected");
-  if (gpsAnchorTid === selTid) {
+  if (onTrain && selTid === onTrainTid) {
+    // his train, inside On Train mode: say exactly how much the
+    // GPS is driving it right now
+    label = "On train \u00b7 " + label +
+      (gpsAnchorTid === selTid
+        ? (gpsPromoted && gpsAnchorLive ? " \u00b7 GPS locked"
+          : gpsAnchorLive ? " \u00b7 position from your GPS" : " \u00b7 GPS anchoring\u2026")
+        : " \u00b7 GPS re-acquiring");
+  } else if (gpsAnchorTid === selTid) {
     label = "Your train \u00b7 " + label +
       (gpsAnchorLive ? " \u00b7 position from your GPS" : " \u00b7 GPS anchoring\u2026");
   } else if (gpsLostTid === selTid && gpsLostAt !== null && t - gpsLostAt < 120) {
     label += " \u00b7 GPS anchor lost \u2014 back to feed";
+  }
+  if (onTrain && onTrainTid && selTid !== onTrainTid) {
+    // viewing another train while locked: make the lock explicit
+    const otr = trips.concat(liveTrips).find(x => x.tid === onTrainTid);
+    if (otr) label += " \u00b7 On Train: " + otr.r + " locked";
   }
   if (label !== chipLastLabel) {
     chipLastLabel = label;
@@ -1931,6 +1948,9 @@ function updateChip(t) {
 }
 if (chipFollowBtn) chipFollowBtn.addEventListener("click", () => {
   if (!selTid) return;
+  // in On Train mode the follow target is his train, whichever
+  // train the chip happens to be showing
+  if (onTrain && onTrainTid) { followTid = followTid ? null : onTrainTid; return; }
   followTid = followTid ? null : selTid;
 });
 const chipCloseBtn = document.getElementById("chipClose");
@@ -1994,7 +2014,7 @@ function locOnFix(pos) {
   }
   locShowNote(null);
   if (!locCentered) { locCentered = true; centerOnUser(); }
-  // a My Train tap that came before the first fix armed a pending
+  // an On Train tap that came before the first fix armed a pending
   // find: run it now, exactly as if tapped with this fix in hand
   if (gpsPendingFind) { gpsPendingFind = false; findMyTrain(); }
 }
@@ -2011,7 +2031,8 @@ function locOnError(err) {
     }
     locWatchId = null;
     if (locateBtn) locateBtn.classList.remove("on");
-    gpsPendingFind = false;   // a denial ends any pending My Train find
+    gpsPendingFind = false;   // a denial ends any pending On Train find
+    onTrain = false; onTrainTid = null; onTrainButtonSync();   // and disarms On Train mode
     locSetState("err");
     locShowNote("Location denied \u2014 allow it for this site in Safari settings");
     return;
@@ -2129,11 +2150,11 @@ function drawUserDot() {
 }
 
 
-/* ---------------- GPS-anchored "my train" ----------------
+/* ---------------- GPS-anchored "On Train" ----------------
    The lettered-line GTFS-RT feeds are largely timetable projections, so
    the train Kevin is actually riding can sit hundreds of metres from
    where the feed puts it. His phone's GPS is ground truth for that one
-   train: "My Train" finds the rendered train whose path passes nearest
+   train: "On Train" finds the rendered train whose path passes nearest
    the fix - strongly preferring the train whose consist actually
    contains the fix, and a direction consistent with the GPS course -
    selects and follows it, and then anchors its rendered position to the
@@ -2156,7 +2177,30 @@ const GPS_DIV_MAX = 400;       // max |GPS - feed| along-path divergence that is
 const GPS_RATE = 25;           // max correction speed, m/s (sim time)
 const GPS_FIX_MAX_AGE = 30;    // fixes older than this (sim seconds) stop anchoring
 const GPS_DIV_HOLD = 60;       // sustained divergence (sim seconds) before the anchor drops
-let gpsAnchorTid = null;       // tid of the GPS-anchored trip (== selTid while anchored)
+// On Train mode (Kevin, 2026-11-28): anchoring exists ONLY inside
+// the mode he toggles with the On Train button - no implicit
+// anchoring from tap-selects any more. While the mode is ON, the
+// anchor may demote (stale fixes, impossible divergence) but the
+// mode stays armed on his train and re-anchors when fixes project
+// onto it again; the mode ends only when he taps OFF, taps the
+// chip's x, or his train's run ends. Sustained-agreement
+// promotion: while ON, when the GPS course and speed agree with
+// his train's bearing and speed continuously for GPS_PROMOTE_S,
+// the anchor is promoted - full-weight correction under the wider
+// GPS_DIV_PROMOTED gate at the faster GPS_RATE_PROMOTED cap, so
+// his GPS continuously drives the train's rendered position. Any
+// disagreement demotes the promotion immediately.
+const GPS_PROMOTE_S = 25;         // sustained agreement (sim s) before promotion
+const GPS_AGREE_COURSE_DEG = 18;  // GPS course within this of the track bearing
+const GPS_AGREE_SPEED_FRAC = 0.25;// GPS speed within this fraction of the train's speed
+const GPS_SPEED_WIN_S = 10;       // train-speed sampling window (sim s)
+const GPS_DIV_PROMOTED = 800;     // divergence gate while promoted (vs GPS_DIV_MAX)
+const GPS_RATE_PROMOTED = 60;     // correction rate while promoted, m/s (vs GPS_RATE)
+let onTrain = false;              // On Train mode engaged
+let onTrainTid = null;            // the locked trip while the mode is on
+let gpsPromoted = false;          // sustained-agreement promotion is active
+let gpsAgreeSince = null;         // sim time continuous agreement began
+let gpsAnchorTid = null;       // tid of the GPS-anchored trip (== onTrainTid while anchored)
 let gpsAnchorObj = null;       // the trip object the anchor state belongs to
 let gpsAnchorBias = 0;         // rider's along-path offset from the head, fixed at anchor time
 let gpsAnchorLive = false;     // a GPS correction was applied on the latest frame
@@ -2215,10 +2259,16 @@ function initGpsAnchor(tr, pos, path) {
 }
 function dropGpsAnchor(lost) {
   if (!gpsAnchorTid) { gpsAnchorLive = false; return; }
-  if (lost) { gpsLostTid = gpsAnchorTid; gpsLostAt = simNow(); }
+  // Inside On Train mode a drop is only a DEMOTION: the correction
+  // stops and glides back, but the mode stays armed on his train
+  // (updateOnTrain re-anchors when fixes project onto it again) and
+  // the chip says "GPS re-acquiring" instead of the lost note.
+  const inMode = onTrain && gpsAnchorTid === onTrainTid;
+  if (lost && !inMode) { gpsLostTid = gpsAnchorTid; gpsLostAt = simNow(); }
   if (gpsAnchorObj) gpsEaseTrip = gpsAnchorObj;
   gpsAnchorTid = null; gpsAnchorObj = null; gpsAnchorLive = false; gpsDivSince = null;
-  if (myTrainBtn) myTrainBtn.classList.remove("on");
+  gpsPromoted = false; gpsAgreeSince = null;
+  onTrainButtonSync();
   chipLastLabel = null;
 }
 function applyMonoClamp(tr, pos, feedD) {
@@ -2246,7 +2296,8 @@ function updateGpsAnchor(t, dtSim, all) {
     }
   }
   gpsAnchorLive = false;
-  if (!gpsAnchorTid) return;
+  if (onTrain && onTrainTid) updateOnTrain(t, dtSim, all);   // not while a pending find is still looking
+  if (!gpsAnchorTid) { gpsPromoted = false; gpsAgreeSince = null; return; }
   const tr = all.find(x => x.tid === gpsAnchorTid);
   if (!tr) { dropGpsAnchor(false); return; }
   const pos = tripPosition(tr, t);
@@ -2262,42 +2313,93 @@ function updateGpsAnchor(t, dtSim, all) {
   if (!locFix || locFixSimT === null || t - locFixSimT > GPS_FIX_MAX_AGE) { dropGpsAnchor(true); return; }
   const proj = projectOntoPath(path, locFix.lon, locFix.lat, feedD + gpsAnchorBias, GPS_SEARCH_M);
   const div = proj ? (proj.dist - gpsAnchorBias) - feedD : Infinity;
-  if (!proj || proj.lat > GPS_LATERAL_MAX || Math.abs(div) > GPS_DIV_MAX) {
+  // sustained-agreement tracking (On Train mode only): agreement
+  // is judged at the rider's own path position - his course
+  // follows the track where he sits, not where the head is
+  if (onTrain && gpsAnchorTid === onTrainTid) {
+    if (proj && gpsAgreement(tr, pos, path, proj.dist, t)) {
+      if (gpsAgreeSince === null) gpsAgreeSince = t;
+      if (t - gpsAgreeSince >= GPS_PROMOTE_S) gpsPromoted = true;
+    } else { gpsAgreeSince = null; gpsPromoted = false; }
+  } else { gpsAgreeSince = null; gpsPromoted = false; }
+  const divGate = gpsPromoted ? GPS_DIV_PROMOTED : GPS_DIV_MAX;
+  if (!proj || proj.lat > GPS_LATERAL_MAX || Math.abs(div) > divGate) {
     if (gpsDivSince === null) gpsDivSince = t;
     if (t - gpsDivSince > GPS_DIV_HOLD) dropGpsAnchor(true);
     return;                            // hold the last correction while diverged
   }
   gpsDivSince = null;
   gpsAnchorLive = true;
-  const target = Math.max(-GPS_DIV_MAX, Math.min(GPS_DIV_MAX, div));
+  const target = Math.max(-divGate, Math.min(divGate, div));
   const cur = tr._gpsOff || 0;
-  const maxStep = GPS_RATE * Math.max(0, dtSim);
+  const maxStep = (gpsPromoted ? GPS_RATE_PROMOTED : GPS_RATE) * Math.max(0, dtSim);
   tr._gpsOff = cur + Math.max(-maxStep, Math.min(maxStep, target - cur));
   applyMonoClamp(tr, pos, feedD);
 }
-function tryGpsAnchor(tr) {
-  // engage the GPS anchor on an already-selected trip when a fresh
-  // fix projects INSIDE its consist span - the same containment
-  // test findMyTrain scores with. Selecting your own train by hand
-  // must not silently leave it on the timetable projection.
-  if (!tr || !locFix || locFixSimT === null) return false;
-  if (simNow() - locFixSimT > GPS_FIX_MAX_AGE) return false;   // fix must be fresh
-  const pos = tripPosition(tr, simNow());
-  if (!pos) return false;
-  const path = PATHS[tr.r + "|" + tr.d];
-  if (!path) return false;
-  const feedD = pos.dist + (tr._off || 0);
-  const proj = projectOntoPath(path, locFix.lon, locFix.lat, feedD, GPS_CAND_M);
-  if (!proj || proj.lat > GPS_LATERAL_MAX) return false;
-  const headC = Math.min(Math.max(feedD, 0), path.total);
-  const along = (headC - proj.dist) * pos.dir;   // > 0: fix behind the head
-  if (along < 0 || along > consistFor(tr.r).totalM) return false;   // outside the consist: no anchor
-  gpsAnchorTid = tr.tid;
+function gpsAgreement(tr, pos, path, projDist, t) {
+  // does the latest fix agree with the train? GPS course within
+  // GPS_AGREE_COURSE_DEG of the track bearing at the rider's path
+  // position, GPS speed within GPS_AGREE_SPEED_FRAC of the train's
+  // sampled speed, the fix fresh, and both actually moving -
+  // agreement is meaningless at a standstill, where the feed
+  // position needs no help anyway
+  if (!locFix || locFixSimT === null || t - locFixSimT > GPS_FIX_MAX_AGE) return false;
+  if (locFix.course === null || locFix.speed === null || locFix.speed <= 2) return false;
+  const p1 = tripPosition(tr, t + GPS_SPEED_WIN_S);
+  if (!p1) return false;
+  const sp = Math.abs(p1.dist - pos.dist) / GPS_SPEED_WIN_S;
+  if (sp < 2) return false;
+  const brg = bearingDegAt(path, projDist, pos.dir);
+  const dc = Math.abs(((locFix.course - brg + 540) % 360) - 180);
+  return dc <= GPS_AGREE_COURSE_DEG && Math.abs(locFix.speed - sp) <= GPS_AGREE_SPEED_FRAC * sp;
+}
+function onTrainButtonSync() {
+  if (!myTrainBtn) return;
+  myTrainBtn.classList.toggle("on", onTrain);
+  myTrainBtn.textContent = onTrain ? "On Train \u2713" : "On Train";
+}
+function onTrainRelease() {
+  // FULL release (tap OFF, or the chip's x in mode): the anchor
+  // glides back to the feed, follow ends, the selection clears,
+  // and nothing re-engages on its own afterwards - no pending
+  // find, and tap-selects never anchor outside the mode
+  onTrain = false; onTrainTid = null;
+  gpsPendingFind = false;
+  gpsPromoted = false; gpsAgreeSince = null;
+  dropGpsAnchor(false);
+  selTid = null; followTid = null; chipLastLabel = null;
+  if (chipEl) chipEl.style.display = "none";
+  onTrainButtonSync();
+}
+function endOnTrainRun() {
+  // his train's run ended (terminus / trip gone): the mode turns
+  // OFF with a note rather than latching onto another trip
+  onTrainRelease();
+  locShowNote("On Train off \u2014 your train's run has ended", "info");
+}
+function updateOnTrain(t, dtSim, all) {
+  // per-frame On Train bookkeeping: run-end detection, plus
+  // re-anchoring after a demotion while the mode stays armed
+  const otr = all.find(x => x.tid === onTrainTid);
+  const opos = otr ? tripPosition(otr, t) : null;
+  if (!otr || !opos) { endOnTrainRun(); return; }
+  if (gpsAnchorTid === onTrainTid) return;   // anchored: updateGpsAnchor owns it
+  if (!locFix || locFixSimT === null || t - locFixSimT > GPS_FIX_MAX_AGE) return;
+  const path = PATHS[otr.r + "|" + otr.d];
+  if (!path) return;
+  const feedD = opos.dist + (otr._off || 0);
+  const proj = projectOntoPath(path, locFix.lon, locFix.lat, feedD + gpsAnchorBias, GPS_SEARCH_M);
+  if (!proj || proj.lat > GPS_LATERAL_MAX) return;
+  const div = (proj.dist - gpsAnchorBias) - feedD;
+  // a fix that already agrees with the train earns the wider
+  // promoted gate for the re-anchor itself: a badly lagging feed
+  // can sit further than GPS_DIV_MAX from the truth
+  const gate = gpsAgreement(otr, opos, path, proj.dist, t) ? GPS_DIV_PROMOTED : GPS_DIV_MAX;
+  if (Math.abs(div) > gate) return;
+  gpsAnchorTid = onTrainTid;
   gpsLostTid = null; gpsLostAt = null;
-  initGpsAnchor(tr, pos, path);
-  if (myTrainBtn) myTrainBtn.classList.add("on");
+  initGpsAnchor(otr, opos, path);
   chipLastLabel = null;
-  return true;
 }
 function checkGpsPending() {
   // backstop for the pending find: locOnFix normally resolves it
@@ -2307,11 +2409,12 @@ function checkGpsPending() {
   if (locFix) { gpsPendingFind = false; findMyTrain(); return; }
   if (performance.now() >= gpsPendingDeadline) {
     gpsPendingFind = false;
+    onTrain = false; onTrainTid = null; onTrainButtonSync();   // no fix, no train: mode off
     locShowNote("No fix yet");
   }
 }
 function findMyTrain() {
-  if (!locFix) { locShowNote("Location unavailable here"); return; }
+  if (!locFix) { onTrain = false; onTrainTid = null; onTrainButtonSync(); locShowNote("Location unavailable here"); return; }
   const t = simNow();
   const all = trips.concat(liveTrips);
   let best = null, bestScore = Infinity;
@@ -2343,16 +2446,25 @@ function findMyTrain() {
     }
     if (score < bestScore) { bestScore = score; best = tr; }
   }
-  if (!best) { locShowNote("No train found near your position"); return; }
+  if (!best) { onTrain = false; onTrainTid = null; onTrainButtonSync(); locShowNote("No train found near your position"); return; }
   locShowNote(null);
+  onTrainTid = best.tid;   // set the lock BEFORE selecting, so selectTrain treats it as his train
   selectTrain(best.tid);
   gpsAnchorTid = best.tid;
   gpsLostTid = null; gpsLostAt = null;
   initGpsAnchor(best, tripPosition(best, t), PATHS[best.r + "|" + best.d]);
-  if (myTrainBtn) myTrainBtn.classList.add("on");
+  onTrainButtonSync();
   chipLastLabel = null;
 }
-function myTrainTap() {
+function onTrainTap() {
+  if (onTrain) {   // tap OFF: full release - nothing re-engages on its own
+    onTrainRelease();
+    locShowNote("On Train off", "info");
+    return;
+  }
+  onTrain = true;
+  onTrainButtonSync();
+  chipLastLabel = null;
   if (locFix) { findMyTrain(); return; }
   // no fix yet: one tap does the whole flow - start locating (the
   // permission prompt fires inside this tap handler, via
@@ -2366,9 +2478,12 @@ function myTrainTap() {
   // environment), startLocate has already surfaced the note on
   // the bar - disarm so no stale pending find lingers
   if (typeof navigator === "undefined" || !navigator.geolocation ||
-      typeof navigator.geolocation.watchPosition !== "function") gpsPendingFind = false;
+      typeof navigator.geolocation.watchPosition !== "function") {
+    gpsPendingFind = false;
+    onTrain = false; onTrainButtonSync();
+  }
 }
-if (myTrainBtn) myTrainBtn.addEventListener("click", myTrainTap);
+if (myTrainBtn) myTrainBtn.addEventListener("click", onTrainTap);
 
 /* ---------------- legend overlay ----------------
    Entries are generated from the page's own data and style constants, so
